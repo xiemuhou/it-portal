@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import time
@@ -32,6 +33,34 @@ def verify(password, encoded):
         return algorithm == 'pbkdf2_sha256' and hmac.compare_digest(digest, hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), int(count)).hex())
     except (ValueError, TypeError, AttributeError):
         return False
+
+
+def ehr_password_hash(source_md5, existing=''):
+    """Store a salted portal verifier of the HR MD5, never its raw value."""
+    if not isinstance(source_md5,str) or not re.fullmatch(r'[0-9a-fA-F]{32}',source_md5):
+        return 'ehr_md5$unavailable'
+    source_md5=source_md5.lower()
+    if existing.startswith('ehr_md5$') and verify(source_md5,existing[len('ehr_md5$'):]):return existing
+    return 'ehr_md5$'+password_hash(source_md5)
+
+
+def user_sources(conn,user_id):
+    links=T['organization_external_links']
+    return set(conn.execute(sa.select(links.c.source_code).where(links.c.entity_type=='user',
+        links.c.local_id==user_id,links.c.source_code.in_(('ehr','ldap')))).scalars())
+
+
+def can_change_password(conn,user_id):
+    return not user_sources(conn,user_id)
+
+
+def verify_login_password(conn,user,password):
+    if not isinstance(password,str):return False
+    if 'ehr' in user_sources(conn,user['id']):
+        encoded=user['password_hash'] or ''
+        if not encoded.startswith('ehr_md5$'):return False
+        return verify(hashlib.md5(password.encode('utf-8')).hexdigest(),encoded[len('ehr_md5$'):])
+    return verify(password,user['password_hash'])
 
 
 def digest(value):
@@ -182,6 +211,7 @@ def current_user(conn, request, optional=False):
 
 def public_user(conn,user,token=''):
     safe={k:user[k] for k in ('id','login_name','display_name','department_id','email','phone')}
+    safe['can_change_password']=can_change_password(conn,user['id'])
     safe['grants']=grants(conn,user)
     safe['csrf']=csrf(token) if token else None
     return safe

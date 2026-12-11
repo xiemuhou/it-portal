@@ -23,7 +23,7 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError, DataError, DBAPIError
 
 from .database import ROOT, TABLES as T, SPECS, metadata, settings, database_url, make_engine, insert_row, row, utcnow, jsonable, uid
-from .security import fail, require, allow, grants, seed, audit, current_user, public_user, password_hash, verify, digest, csrf, login_limited, reset_failures, PERMISSIONS
+from .security import fail, require, allow, grants, seed, audit, current_user, public_user, password_hash, verify, verify_login_password, can_change_password, digest, csrf, login_limited, reset_failures, PERMISSIONS
 from . import tickets, catalog, transfers, ledger, ipam, organization, ldap_sync, ai, consumables, memos
 from .content import register_content
 from .operations import FileStorage,configure_logging,close_logging,cleanup_logs,purge_expired,set_request_id,reset_request_id,current_request_id
@@ -270,7 +270,7 @@ def make_app(url=None,data_dir=None,initialize=None):
         login_limited(limit_key)
         with engine.begin() as conn:
             users=T['users'];user=conn.execute(sa.select(users).where(users.c.login_name==login)).mappings().first()
-            if not user or not verify(password,user['password_hash']) or user['account_state']!='active' or user['is_archived']:fail('账号或密码错误',401)
+            if not user or user['account_state']!='active' or user['is_archived'] or not verify_login_password(conn,user,password):fail('账号或密码错误',401)
             reset_failures(limit_key);token=secrets.token_urlsafe(32);now=utcnow()
             insert_row(conn,'user_sessions',{'user_id':user['id'],'token_hash':digest(token),'csrf_hash':digest(csrf(token)),
                 'auth_version':user['auth_version'],'expires_at':now+timedelta(hours=8),'idle_expires_at':now+timedelta(minutes=10),'last_seen_at':now})
@@ -291,6 +291,7 @@ def make_app(url=None,data_dir=None,initialize=None):
     def change_password(request:Request,body:dict):
         with engine.begin() as conn:
             user=current_user(conn,request)
+            if not can_change_password(conn,user['id']):fail('外部同步账号请在来源系统修改密码',403)
             if not verify(body.get('old_password',''),user['password_hash']):fail('当前密码不正确')
             new=password_hash(body.get('password'));u=T['users']
             conn.execute(u.update().where(u.c.id==user['id']).values(password_hash=new,auth_version=user['auth_version']+1))
@@ -347,6 +348,7 @@ def make_app(url=None,data_dir=None,initialize=None):
             for r in rows:
                 r.pop('password_hash',None)
                 sources=linked.get(r['id'],set());r['source_type']='ehr' if 'ehr' in sources else 'ldap' if 'ldap' in sources else 'manual'
+                r['can_change_password']=not sources
                 r['role_ids']=[v[0] for v in conn.execute(sa.select(T['user_roles'].c.role_id).where(T['user_roles'].c.user_id==r['id']))]
                 r['position_ids']=[v[0] for v in conn.execute(sa.select(T['user_job_assignments'].c.position_id).where(T['user_job_assignments'].c.user_id==r['id']))]
                 department=department_map.get(r.get('department_id'));r['department_name']=department['name'] if department else None
@@ -448,6 +450,7 @@ def make_app(url=None,data_dir=None,initialize=None):
         with engine.begin() as conn:
             user=current_user(conn,request);require(conn,user,'user.password');old=row(conn,'users',key)
             if not old:fail('用户不存在',404)
+            if not can_change_password(conn,old['id']):fail('外部同步账号请在来源系统修改密码',403)
             new=body.get('password') or secrets.token_urlsafe(12)
             checked_version(conn,'users',old,body,{'password_hash':password_hash(new),'auth_version':old['auth_version']+1},user)
             audit(conn,user,'user.password.admin','users',key)

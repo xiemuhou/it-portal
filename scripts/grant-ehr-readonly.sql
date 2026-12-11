@@ -12,9 +12,10 @@ GO
 GRANT SELECT ON OBJECT::dbo.V_Employee TO [itportal_ehr_reader];
 GRANT SELECT ON OBJECT::dbo.V_Department TO [itportal_ehr_reader];
 GRANT SELECT ON OBJECT::dbo.V_Employee_JOB TO [itportal_ehr_reader];
+GRANT SELECT ON OBJECT::dbo.[User] TO [itportal_ehr_reader];
 GO
 
-/* Verification: this should return exactly the three explicitly granted objects. */
+/* Verification: this should return the four explicitly granted objects. */
 SELECT OBJECT_SCHEMA_NAME(major_id) AS schema_name,
        OBJECT_NAME(major_id) AS object_name,
        permission_name

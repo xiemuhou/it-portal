@@ -9,14 +9,19 @@ from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from .database import TABLES as T, insert_row, row, utcnow
-from .security import audit, fail, password_hash, require
+from .security import audit, fail, ehr_password_hash, require
 from .tickets import text
 
 SOURCE='ehr'
-ALLOWED_VIEWS=('dbo.V_Employee','dbo.V_Department','dbo.V_Employee_JOB')
+ALLOWED_VIEWS=('dbo.V_Employee','dbo.V_Department','dbo.V_Employee_JOB','dbo.[User]')
 EHR_QUERIES={
     'departments': "SELECT ParentCode AS parent_code, Code AS department_code, Name AS department_name FROM dbo.V_Department WHERE OrgCode = :org_code",
-    'employees': "SELECT stuffCode AS employee_code, FullName AS full_name, DepartmentCode AS department_code, DimissionDate AS dimission_date FROM dbo.V_Employee",
+    'employees': """SELECT e.StuffCode AS employee_code, e.FullName AS full_name,
+        e.DepartmentCode AS department_code, e.DimissionDate AS dimission_date,
+        u.[Password] AS source_password, u.PasswordSalt, u.Md5Hash
+        FROM dbo.V_Employee AS e
+        LEFT JOIN dbo.[User] AS u ON e.StuffCode = u.[Name]
+        WHERE e.OrgCode = :org_code""",
     'jobs': "SELECT stuffCode AS employee_code, DepartmentCode AS department_code, JobTitle AS job_title FROM dbo.V_Employee_JOB",
 }
 
@@ -40,7 +45,7 @@ def _external_url(config):
 
 
 def read_ehr(config):
-    """Execute only the three fixed SELECT statements; no caller-supplied SQL."""
+    """Execute only fixed read-only queries; credential fields stay server-side."""
     engine=sa.create_engine(_external_url(config),pool_pre_ping=True,hide_parameters=True)
     @sa.event.listens_for(engine,'before_cursor_execute')
     def select_only(_conn,_cursor,statement,_parameters,_context,_many):
@@ -50,7 +55,7 @@ def read_ehr(config):
         with engine.connect() as conn:
             result={}
             for name,sql in EHR_QUERIES.items():
-                parameters={'org_code':str(config.get('ehr_org_code','ORG_ROOT'))} if name=='departments' else {}
+                parameters={'org_code':str(config.get('ehr_org_code','ORG_ROOT'))} if name in ('departments','employees') else {}
                 result[name]=[dict(v) for v in conn.execute(sa.text(sql),parameters).mappings()]
             return result
     finally:
@@ -119,9 +124,10 @@ def _apply(conn,data,actor_id=None):
         department_id=department_ids.get(dept_code)
         if not department_id:counts['employees_outside_scope']+=1;continue
         if not re.fullmatch(r'[a-z0-9][a-z0-9_.@-]{0,127}',login):errors.append(f'员工工号 {raw_code} 不能作为系统登录名');continue
-        if len(raw_code)<8 or len(raw_code)>256:errors.append(f'员工 {raw_code} 的工号不符合 8～256 位初始密码策略');continue
         local_id=_linked_id(conn,'user',raw_code)
         old=row(conn,'users',local_id) if local_id else conn.execute(sa.select(users).where(sa.or_(users.c.employee_no==raw_code,users.c.login_name==login))).mappings().first()
+        credential=ehr_password_hash(item.get('Md5Hash'),old['password_hash'] if old else '')
+        if credential=='ehr_md5$unavailable':errors.append(f'员工 {raw_code} 的 HR MD5 摘要缺失或格式无效，无法登录')
         departed=item.get('dimission_date') is not None and str(item.get('dimission_date')).strip()!=''
         if old:
             collision=conn.execute(sa.select(users.c.id).where(users.c.login_name==login,users.c.id!=old['id'])).first()
@@ -129,13 +135,15 @@ def _apply(conn,data,actor_id=None):
             values={'login_name':login,'display_name':name,'employee_no':raw_code,'department_id':department_id,'is_archived':False,
                     'archived_at':None,'archived_by_user_id':None,'updated_at':now,'updated_by_user_id':actor_id,'version':old['version']+1}
             if first_sync:
-                values.update(password_hash=password_hash(raw_code),account_state='disabled' if departed else 'active',auth_version=old['auth_version']+1)
+                values.update(account_state='disabled' if departed else 'active',auth_version=old['auth_version']+1)
             elif departed and old['account_state']!='disabled':
                 values.update(account_state='disabled',auth_version=old['auth_version']+1);counts['users_disabled']+=1
+            if credential!=old['password_hash']:
+                values.update(password_hash=credential,auth_version=old['auth_version']+1)
             conn.execute(users.update().where(users.c.id==old['id']).values(**values));local_id=old['id'];counts['users_updated']+=1
         else:
             local_id=insert_row(conn,'users',{'login_name':login,'display_name':name,'employee_no':raw_code,'department_id':department_id,
-                'password_hash':password_hash(raw_code),'account_state':'disabled' if (departed or not first_sync) else 'active','auth_version':1},actor_id)['id']
+                'password_hash':credential,'account_state':'disabled' if (departed or not first_sync) else 'active','auth_version':1},actor_id)['id']
             if employee_role:insert_row(conn,'user_roles',{'user_id':local_id,'role_id':employee_role},actor_id)
             counts['users_created']+=1
         user_ids[raw_code]=local_id;_link(conn,'user',raw_code,local_id,now)

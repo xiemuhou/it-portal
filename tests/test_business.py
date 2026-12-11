@@ -4,6 +4,7 @@ from datetime import datetime,timedelta
 from io import BytesIO
 from pathlib import Path
 import json
+import hashlib
 import os
 import tempfile
 import time
@@ -77,7 +78,7 @@ class BusinessTests(unittest.TestCase):
 
     def test_ehr_organization_sync_first_and_incremental_rules(self):
         first={'departments':[{'parent_code':'','department_code':'D001','department_name':'研发部'}],
-            'employees':[{'employee_code':'00000001','full_name':'张三','department_code':'D001','dimission_date':None}],
+            'employees':[{'employee_code':'00000001','full_name':'张三','department_code':'D001','dimission_date':None,'Md5Hash':hashlib.md5(b'hr-password').hexdigest()}],
             'jobs':[{'employee_code':'00000001','department_code':'D001','job_title':'工程师'}]}
         before=self.client.get('/api/organization/sync-status').json().get('state') or {}
         with patch.object(organization,'read_ehr',return_value=first):
@@ -88,7 +89,7 @@ class BusinessTests(unittest.TestCase):
                 if state.get('last_attempt_at')!=before.get('last_attempt_at') and state.get('last_status') not in (None,'running'):break
                 time.sleep(.1)
         self.assertTrue(self.client.get('/api/organization/sync-status').json()['state']['first_success_at'])
-        self.login('00000001','00000001')
+        self.login('00000001','hr-password')
         self.login('admin','test-admin-2026')
         second={'departments':first['departments'],
             'employees':[first['employees'][0],{'employee_code':'00000002','full_name':'李四','department_code':'D001','dimission_date':None}],
@@ -106,6 +107,49 @@ class BusinessTests(unittest.TestCase):
             self.assertEqual(user['account_state'],'disabled')
             assignment=conn.execute(sa.select(sa.func.count()).select_from(T['user_job_assignments']).where(T['user_job_assignments'].c.user_id==user['id'])).scalar_one()
             self.assertEqual(assignment,1)
+
+    def test_ehr_md5_login_refresh_and_password_restrictions(self):
+        data={'departments':[{'parent_code':'','department_code':'HR','department_name':'测试部门'}],
+            'employees':[{'employee_code':'123','full_name':'测试人员','department_code':'HR','dimission_date':None,
+                'Md5Hash':hashlib.md5('测试密码'.encode('utf-8')).hexdigest().upper(),'source_password':'ignored','PasswordSalt':'ignored'}],
+            'jobs':[]}
+        def sync():
+            with self.app.state.engine.begin() as conn:return organization._apply(conn,data)
+        sync()
+        user=self.login('123','测试密码')
+        self.assertFalse(user['can_change_password'])
+        self.assertEqual(self.client.post('/api/auth/password',json={'old_password':'测试密码','password':'new-pass-123'}).status_code,403)
+        self.assertEqual(self.client.post('/api/auth/login',json={'login_name':'123','password':'123'}).status_code,401)
+        self.assertEqual(self.client.post('/api/auth/login',json={'login_name':'123','password':data['employees'][0]['Md5Hash']}).status_code,401)
+        with self.app.state.engine.begin() as conn:
+            before=dict(conn.execute(sa.select(T['users']).where(T['users'].c.id==user['id'])).mappings().one())
+            self.assertNotIn(data['employees'][0]['Md5Hash'].lower(),before['password_hash'])
+        sync()
+        with self.app.state.engine.begin() as conn:
+            same=dict(conn.execute(sa.select(T['users']).where(T['users'].c.id==user['id'])).mappings().one())
+            self.assertEqual(before['password_hash'],same['password_hash'])
+            self.assertEqual(before['auth_version'],same['auth_version'])
+        self.login('admin','test-admin-2026')
+        listed=self.client.get('/api/users',params={'q':'123'}).json()['items'][0]
+        self.assertFalse(listed['can_change_password'])
+        reset=self.client.post('/api/users/'+user['id']+'/password',json={'version':listed['version'],'password':'new-pass-123'})
+        self.assertEqual(reset.status_code,403)
+        self.login('123','测试密码')
+        data['employees'][0]['Md5Hash']=hashlib.md5(b'changed-hr-pass').hexdigest()
+        sync()
+        self.assertIsNone(self.client.get('/api/session').json()['user'])
+        self.assertEqual(self.client.post('/api/auth/login',json={'login_name':'123','password':'测试密码'}).status_code,401)
+        self.login('123','changed-hr-pass')
+        for invalid in (None,'','not-a-hash'):
+            data['employees'][0]['Md5Hash']=invalid
+            result=sync()
+            self.assertTrue(result['errors'])
+            self.assertEqual(self.client.post('/api/auth/login',json={'login_name':'123','password':'changed-hr-pass'}).status_code,401)
+        self.login('admin','test-admin-2026')
+        self.assertTrue(self.admin['can_change_password'])
+        self.login('employee-a')
+        self.assertEqual(self.client.post('/api/auth/password',json={'old_password':'test-user-2026','password':'manual-pass-123'}).status_code,200)
+        self.login('employee-a','manual-pass-123')
 
     def test_user_list_exposes_top_department_roles_and_department_filter(self):
         root=self.client.post('/api/data/departments',json={'code':'ORG-ROOT','name':'制造中心','is_enabled':True})
